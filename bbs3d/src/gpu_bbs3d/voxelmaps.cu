@@ -1,6 +1,8 @@
 #include <gpu_bbs3d/voxelmaps.cuh>
 #include <gpu_bbs3d/stream_manager/check_error.cuh>
 
+#include <limits>
+
 namespace gpu {
 
 VoxelMaps::VoxelMaps() : min_level_res_(1.0f), max_level_(6), max_bucket_scan_count_(10) {}
@@ -49,6 +51,8 @@ void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, con
 
   // host to device
   set_buckets_on_device(multi_buckets, v_rate, stream);
+  // Insertion takes the first empty bucket in the lookup's probe sequence.
+  stop_at_empty_bucket_ = true;
 }
 
 std::vector<Eigen::Vector3i> VoxelMaps::create_neighbor_coords(const Eigen::Vector3i& vec) {
@@ -75,7 +79,7 @@ VoxelMaps::Buckets VoxelMaps::create_hash_buckets(const UnorderedVoxelMap& unord
     for (const auto& voxel : unordered_voxelmap) {
       Eigen::Vector4i coord;
       coord << voxel.first.x(), voxel.first.y(), voxel.first.z(), 1;
-      const std::uint32_t hash = (coord[0] * 73856093) ^ (coord[1] * 19349669) ^ (coord[2] * 83492791);
+      const std::uint32_t hash = voxel_hash(coord.x(), coord.y(), coord.z());
 
       // Find empty bucket
       for (int i = 0; i < max_bucket_scan_count_; i++) {
@@ -99,6 +103,8 @@ VoxelMaps::Buckets VoxelMaps::create_hash_buckets(const UnorderedVoxelMap& unord
 }
 
 void VoxelMaps::set_buckets_on_device(const std::vector<Buckets>& multi_buckets, const int v_rate, cudaStream_t stream) {
+  // Uploaded bucket arrays need not have been built using first-empty insertion.
+  stop_at_empty_bucket_ = false;
   d_multi_buckets_.resize(multi_buckets.size());
   voxelmaps_info_.resize(multi_buckets.size());
 
@@ -115,8 +121,9 @@ void VoxelMaps::set_buckets_on_device(const std::vector<Buckets>& multi_buckets,
     VoxelMapInfo info;
     info.res = resolution;
     info.inv_res = 1.0f / resolution;
-    info.max_bucket_scan_count = max_bucket_scan_count_;
+    info.max_bucket_scan_count = buckets_size > 0 ? max_bucket_scan_count_ : 0;
     info.num_buckets = buckets_size;
+    info.bucket_count_reciprocal = buckets_size > 0 ? std::numeric_limits<std::uint32_t>::max() / buckets_size : 0;
     voxelmaps_info_[i] = info;
 
     resolution = resolution * v_rate;

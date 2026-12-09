@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <iostream>
 #include <unordered_map>
 #include <Eigen/Dense>
@@ -12,9 +13,15 @@ namespace gpu {
 struct VoxelMapInfo {
   int num_buckets;
   int max_bucket_scan_count;
+  std::uint32_t bucket_count_reciprocal;
   float res;
   float inv_res;
 };
+
+__host__ __device__ inline std::uint32_t voxel_hash(int x, int y, int z) {
+  return (static_cast<std::uint32_t>(x) * 73856093u) ^ (static_cast<std::uint32_t>(y) * 19349669u) ^
+         (static_cast<std::uint32_t>(z) * 83492791u);
+}
 
 class VoxelMaps {
 public:
@@ -51,6 +58,8 @@ public:
 
   int get_max_bucket_scan_count() const { return max_bucket_scan_count_; }
 
+  bool can_stop_at_empty_bucket() const { return stop_at_empty_bucket_; }
+
   void create_voxelmaps(const std::vector<Eigen::Vector3f>& points, const int v_rate, cudaStream_t stream);
 
   void set_buckets_on_device(const std::vector<Buckets>& multi_buckets, const int v_rate, cudaStream_t stream);
@@ -70,5 +79,6 @@ public:
 private:
   float min_level_res_;
   int max_level_, max_bucket_scan_count_;
+  bool stop_at_empty_bucket_ = false;
 };
 }  // namespace gpu

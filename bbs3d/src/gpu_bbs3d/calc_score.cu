@@ -4,7 +4,7 @@
 #include <discrete_transformation/discrete_transformation.hpp>
 
 namespace gpu {
-template <bool PruneBelowMinimum>
+template <bool PruneBelowMinimum, bool StopAtEmptyBucket>
 __global__ void calc_scores_kernel(
   const thrust::device_ptr<Eigen::Vector4i*> multi_buckets_ptrs,
   const thrust::device_ptr<VoxelMapInfo> voxelmap_info_ptr,
@@ -23,6 +23,8 @@ __global__ void calc_scores_kernel(
   const VoxelMapInfo& voxelmap_info = *thrust::raw_pointer_cast(voxelmap_info_ptr + trans.level);
   const AngularInfo& ang_info = *thrust::raw_pointer_cast(d_ang_info_vec_ptr + trans.level);
   const Eigen::Vector4i* buckets = thrust::raw_pointer_cast(multi_buckets_ptrs)[trans.level];
+  const std::uint32_t num_buckets = voxelmap_info.num_buckets;
+  const std::uint32_t bucket_count_reciprocal = voxelmap_info.bucket_count_reciprocal;
 
   const Eigen::Vector3f translation(trans.x * voxelmap_info.res, trans.y * voxelmap_info.res, trans.z * voxelmap_info.res);
   const Eigen::AngleAxisf yaw(trans.yaw * ang_info.rpy_res.z() + ang_info.min_rpy.z(), Eigen::Vector3f::UnitZ());
@@ -37,12 +39,20 @@ __global__ void calc_scores_kernel(
 
     // coord to hash
     const Eigen::Vector3i coord = (transed_point.array() * voxelmap_info.inv_res).floor().cast<int>();
-    const std::uint32_t hash = (coord[0] * 73856093) ^ (coord[1] * 19349669) ^ (coord[2] * 83492791);
+    const std::uint32_t hash = voxel_hash(coord.x(), coord.y(), coord.z());
 
     // open addressing
     for (int j = 0; j < voxelmap_info.max_bucket_scan_count; j++) {
-      const std::uint32_t bucket_index = (hash + j) % voxelmap_info.num_buckets;
+      const std::uint32_t probe_hash = hash + j;
+      // floor((2^32 - 1) / num_buckets) underestimates the quotient by at most one after multiply-high.
+      const std::uint32_t quotient = __umulhi(probe_hash, bucket_count_reciprocal);
+      const std::uint32_t remainder = probe_hash - quotient * num_buckets;
+      const std::uint32_t bucket_index = remainder >= num_buckets ? remainder - num_buckets : remainder;
       const Eigen::Vector4i bucket = buckets[bucket_index];
+
+      if (StopAtEmptyBucket && bucket.w() == 0) {
+        break;
+      }
 
       if (bucket.x() != coord.x() || bucket.y() != coord.y() || bucket.z() != coord.z()) {
         continue;
@@ -80,7 +90,10 @@ std::vector<DiscreteTransformation<float>> BBS3D::calc_scores(
   const size_t num_blocks = (transset_size + (block_size - 1)) / block_size;
 
   const int max_misses = static_cast<int>(src_points_.size()) - std::max(0, minimum_score);
-  const auto score_kernel = minimum_score > 0 ? calc_scores_kernel<true> : calc_scores_kernel<false>;
+  const bool stop_at_empty_bucket = voxelmaps_ptr_->can_stop_at_empty_bucket();
+  const auto score_kernel = minimum_score > 0
+    ? (stop_at_empty_bucket ? calc_scores_kernel<true, true> : calc_scores_kernel<true, false>)
+    : (stop_at_empty_bucket ? calc_scores_kernel<false, true> : calc_scores_kernel<false, false>);
   score_kernel<<<num_blocks, block_size, 0, stream>>>(
     voxelmaps_ptr_->d_multi_buckets_ptrs_.data(),
     voxelmaps_ptr_->d_voxelmaps_info_.data(),
