@@ -152,19 +152,22 @@ void BBS3D::localize() {
 }
 
 void BBS3D::localize(const CandidateFilterFactory& make_filter) {
-  // Calc localize time limit
-  const auto start_time = std::chrono::steady_clock::now();
+  using Clock = std::chrono::steady_clock;
+  const auto start_time = Clock::now();
   const auto time_limit = start_time + timeout_duration_;
   has_timed_out_ = false;
   has_localized_ = false;
-
-  // Initialize best score
   best_score_ = 0;
+  if (use_timeout_ && timeout_duration_.count() <= 0) {
+    has_timed_out_ = true;
+    elapsed_time_ = 0;
+    return;
+  }
+
   const int score_threshold = std::floor(src_points_.size() * score_threshold_percentage_);
   int best_score = score_threshold;
   DiscreteTransformation<float> best_trans(best_score);
 
-  // Preapre initial transset
   const int max_level = voxelmaps_ptr_->get_max_level();
   std::vector<AngularInfo> ang_info_vec(max_level + 1);
   calc_angular_info(ang_info_vec);
@@ -183,17 +186,16 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
     cudaMemcpyHostToDevice,
     stream);
 
-  auto init_transset = create_init_transset(ang_info_vec[max_level]);
-  prune(init_transset, 0);
-  if (init_transset.empty()) {
-    elapsed_time_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count();
-    return;
+  std::priority_queue<DiscreteTransformation<float>> trans_queue;
+  {
+    auto roots = create_init_transset(ang_info_vec[max_level]);
+    prune(roots, 0);
+    if (!roots.empty() && (!use_timeout_ || Clock::now() < time_limit)) {
+      // Score every root exactly to preserve the initial heap order for tied scores.
+      const auto scored = calc_scores(roots, d_ang_info_vec, 0);
+      trans_queue = decltype(trans_queue)(scored.begin(), scored.end());
+    }
   }
-
-  // Score every root exactly to preserve the initial heap order for tied scores.
-  const auto init_transset_output = calc_scores(init_transset, d_ang_info_vec, 0);
-
-  std::priority_queue<DiscreteTransformation<float>> trans_queue(init_transset_output.begin(), init_transset_output.end());
 
   std::vector<DiscreteTransformation<float>> branch_stock;
   branch_stock.reserve(branch_copy_size_);
@@ -204,13 +206,10 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
     }
     branch_stock.clear();
   };
-  while (!trans_queue.empty() || (keep && !branch_stock.empty())) {
-    if (use_timeout_ && std::chrono::steady_clock::now() > time_limit) {
-      has_timed_out_ = true;
-      break;
-    }
+  while (!trans_queue.empty() || !branch_stock.empty()) {
+    if (use_timeout_ && Clock::now() >= time_limit) break;
 
-    // A filtered branch can leave the heap empty with a partial batch to score.
+    // The last expanded candidate can leave a partial batch to score.
     if (trans_queue.empty()) {
       score_pending();
       continue;
@@ -228,7 +227,6 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
     if (trans.score < best_score) {
       continue;
     }
-
     if (trans.is_leaf()) {
       best_trans = trans;
       best_score = trans.score;
@@ -244,20 +242,17 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
     }
   }
 
-  // Calc localization elapsed time
-  const auto end_time = std::chrono::steady_clock::now();
-  elapsed_time_ = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count() / 1e6;
+  const auto end_time = Clock::now();
+  elapsed_time_ = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+  has_timed_out_ = use_timeout_ && end_time >= time_limit;
 
-  // Not localized
   if (best_score == score_threshold || has_timed_out_) {
-    has_localized_ = false;
     return;
   }
 
   float min_res = voxelmaps_ptr_->get_min_res();
   global_pose_ = best_trans.create_matrix(min_res, ang_info_vec[0].rpy_res, ang_info_vec[0].min_rpy);
   best_score_ = best_score;
-  has_timed_out_ = false;
   has_localized_ = true;
 }
 }  // namespace gpu
