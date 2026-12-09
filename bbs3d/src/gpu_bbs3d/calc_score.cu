@@ -22,15 +22,15 @@ __global__ void calc_scores_kernel(
   const AngularInfo& ang_info = *thrust::raw_pointer_cast(d_ang_info_vec_ptr + trans.level);
   const Eigen::Vector4i* buckets = thrust::raw_pointer_cast(multi_buckets_ptrs)[trans.level];
 
+  const Eigen::Vector3f translation(trans.x * voxelmap_info.res, trans.y * voxelmap_info.res, trans.z * voxelmap_info.res);
+  const Eigen::AngleAxisf yaw(trans.yaw * ang_info.rpy_res.z() + ang_info.min_rpy.z(), Eigen::Vector3f::UnitZ());
+  const Eigen::AngleAxisf pitch(trans.pitch * ang_info.rpy_res.y() + ang_info.min_rpy.y(), Eigen::Vector3f::UnitY());
+  const Eigen::AngleAxisf roll(trans.roll * ang_info.rpy_res.x() + ang_info.min_rpy.x(), Eigen::Vector3f::UnitX());
+  const Eigen::Matrix3f rotation = (yaw * pitch * roll).toRotationMatrix();
+
   int score = 0;
   for (size_t i = 0; i < num_points; i++) {
     const Eigen::Vector3f& point = thrust::raw_pointer_cast(points_ptr)[i];
-
-    const Eigen::Vector3f translation(trans.x * voxelmap_info.res, trans.y * voxelmap_info.res, trans.z * voxelmap_info.res);
-    Eigen::Matrix3f rotation;
-    rotation = Eigen::AngleAxisf(trans.yaw * ang_info.rpy_res.z() + ang_info.min_rpy.z(), Eigen::Vector3f::UnitZ()) *
-               Eigen::AngleAxisf(trans.pitch * ang_info.rpy_res.y() + ang_info.min_rpy.y(), Eigen::Vector3f::UnitY()) *
-               Eigen::AngleAxisf(trans.roll * ang_info.rpy_res.x() + ang_info.min_rpy.x(), Eigen::Vector3f::UnitX());
     const Eigen::Vector3f transed_point = rotation * point + translation;
 
     // coord to hash
