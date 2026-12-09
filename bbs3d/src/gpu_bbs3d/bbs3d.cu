@@ -173,8 +173,8 @@ void BBS3D::localize() {
 
   const auto init_transset = create_init_transset(ang_info_vec[max_level]);
 
-  // Calc initial transset scores
-  const auto init_transset_output = calc_scores(init_transset, d_ang_info_vec);
+  // Score every root exactly to preserve the initial heap order for tied scores.
+  const auto init_transset_output = calc_scores(init_transset, d_ang_info_vec, 0);
 
   std::priority_queue<DiscreteTransformation<float>> trans_queue(init_transset_output.begin(), init_transset_output.end());
 
@@ -191,7 +191,7 @@ void BBS3D::localize() {
 
     // Calculate remaining branch_stock when queue is empty
     if (trans_queue.empty() && !branch_stock.empty()) {
-      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec);
+      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec, best_score);
       for (const auto& output : transset_output) {
         if (output.score < best_score) continue;  // pruning
         trans_queue.push(output);
@@ -213,7 +213,7 @@ void BBS3D::localize() {
     }
 
     if (branch_stock.size() >= branch_copy_size_) {
-      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec);
+      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec, best_score);
       for (const auto& output : transset_output) {
         if (output.score < best_score) continue;  // pruning
         trans_queue.push(output);

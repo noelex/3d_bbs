@@ -91,7 +91,8 @@ private:
 
   std::vector<DiscreteTransformation<float>> calc_scores(
     const std::vector<DiscreteTransformation<float>>& h_transset,
-    thrust::device_vector<AngularInfo>& d_ang_info_vec);
+    thrust::device_vector<AngularInfo>& d_ang_info_vec,
+    int minimum_score);
 
   // pcd iof
   bool load_voxel_params(const std::string& voxelmaps_folder_path);

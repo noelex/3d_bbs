@@ -4,6 +4,7 @@
 #include <discrete_transformation/discrete_transformation.hpp>
 
 namespace gpu {
+template <bool PruneBelowMinimum>
 __global__ void calc_scores_kernel(
   const thrust::device_ptr<Eigen::Vector4i*> multi_buckets_ptrs,
   const thrust::device_ptr<VoxelMapInfo> voxelmap_info_ptr,
@@ -11,7 +12,8 @@ __global__ void calc_scores_kernel(
   thrust::device_ptr<DiscreteTransformation<float>> trans_ptr,
   size_t index_size,
   const thrust::device_ptr<Eigen::Vector3f> points_ptr,
-  size_t num_points) {
+  size_t num_points,
+  int max_misses) {
   const size_t pose_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (pose_index > index_size) {
     return;
@@ -51,13 +53,20 @@ __global__ void calc_scores_kernel(
         break;
       }
     }
+
+    if (PruneBelowMinimum && static_cast<int>(i + 1) - score > max_misses) {
+      // Even hitting every remaining point would leave the score below the CPU cutoff.
+      trans.score = -1;
+      return;
+    }
   }
   trans.score = score;
 }
 
 std::vector<DiscreteTransformation<float>> BBS3D::calc_scores(
   const std::vector<DiscreteTransformation<float>>& h_transset,
-  thrust::device_vector<AngularInfo>& d_ang_info_vec) {
+  thrust::device_vector<AngularInfo>& d_ang_info_vec,
+  int minimum_score) {
   size_t transset_size = h_transset.size();
   thrust::device_vector<DiscreteTransformation<float>> d_transset(transset_size);
   check_error << cudaMemcpyAsync(
@@ -70,14 +79,17 @@ std::vector<DiscreteTransformation<float>> BBS3D::calc_scores(
   const size_t block_size = 32;
   const size_t num_blocks = (transset_size + (block_size - 1)) / block_size;
 
-  calc_scores_kernel<<<num_blocks, block_size, 0, stream>>>(
+  const int max_misses = static_cast<int>(src_points_.size()) - std::max(0, minimum_score);
+  const auto score_kernel = minimum_score > 0 ? calc_scores_kernel<true> : calc_scores_kernel<false>;
+  score_kernel<<<num_blocks, block_size, 0, stream>>>(
     voxelmaps_ptr_->d_multi_buckets_ptrs_.data(),
     voxelmaps_ptr_->d_voxelmaps_info_.data(),
     d_ang_info_vec.data(),
     d_transset.data(),
     transset_size - 1,
     d_src_points_.data(),
-    src_points_.size());
+    src_points_.size(),
+    max_misses);
 
   std::vector<DiscreteTransformation<float>> h_output(transset_size);
   check_error << cudaMemcpyAsync(
