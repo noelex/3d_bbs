@@ -148,10 +148,15 @@ std::vector<DiscreteTransformation<float>> BBS3D::create_init_transset(const Ang
 }
 
 void BBS3D::localize() {
+  localize({});
+}
+
+void BBS3D::localize(const CandidateFilterFactory& make_filter) {
   // Calc localize time limit
-  const auto start_time = std::chrono::system_clock::now();
+  const auto start_time = std::chrono::steady_clock::now();
   const auto time_limit = start_time + timeout_duration_;
   has_timed_out_ = false;
+  has_localized_ = false;
 
   // Initialize best score
   best_score_ = 0;
@@ -163,6 +168,13 @@ void BBS3D::localize() {
   const int max_level = voxelmaps_ptr_->get_max_level();
   std::vector<AngularInfo> ang_info_vec(max_level + 1);
   calc_angular_info(ang_info_vec);
+  const auto keep = make_filter ? make_filter(ang_info_vec, voxelmaps_ptr_->get_min_res(), static_cast<int>(v_rate_)) : CandidateFilter{};
+  const auto prune = [&](std::vector<DiscreteTransformation<float>>& candidates, std::size_t from) {
+    if (!keep) return;
+    candidates.erase(
+      std::remove_if(candidates.begin() + from, candidates.end(), [&](const auto& candidate) { return !keep(candidate); }),
+      candidates.end());
+  };
   thrust::device_vector<AngularInfo> d_ang_info_vec(ang_info_vec.size());
   check_error << cudaMemcpyAsync(
     thrust::raw_pointer_cast(d_ang_info_vec.data()),
@@ -171,7 +183,12 @@ void BBS3D::localize() {
     cudaMemcpyHostToDevice,
     stream);
 
-  const auto init_transset = create_init_transset(ang_info_vec[max_level]);
+  auto init_transset = create_init_transset(ang_info_vec[max_level]);
+  prune(init_transset, 0);
+  if (init_transset.empty()) {
+    elapsed_time_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count();
+    return;
+  }
 
   // Score every root exactly to preserve the initial heap order for tied scores.
   const auto init_transset_output = calc_scores(init_transset, d_ang_info_vec, 0);
@@ -180,10 +197,23 @@ void BBS3D::localize() {
 
   std::vector<DiscreteTransformation<float>> branch_stock;
   branch_stock.reserve(branch_copy_size_);
-  while (!trans_queue.empty()) {
-    if (use_timeout_ && std::chrono::system_clock::now() > time_limit) {
+  const auto score_pending = [&] {
+    const auto output = calc_scores(branch_stock, d_ang_info_vec, best_score);
+    for (const auto& candidate : output) {
+      if (candidate.score >= best_score) trans_queue.push(candidate);
+    }
+    branch_stock.clear();
+  };
+  while (!trans_queue.empty() || (keep && !branch_stock.empty())) {
+    if (use_timeout_ && std::chrono::steady_clock::now() > time_limit) {
       has_timed_out_ = true;
       break;
+    }
+
+    // A filtered branch can leave the heap empty with a partial batch to score.
+    if (trans_queue.empty()) {
+      score_pending();
+      continue;
     }
 
     auto trans = trans_queue.top();
@@ -191,12 +221,7 @@ void BBS3D::localize() {
 
     // Calculate remaining branch_stock when queue is empty
     if (trans_queue.empty() && !branch_stock.empty()) {
-      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec, best_score);
-      for (const auto& output : transset_output) {
-        if (output.score < best_score) continue;  // pruning
-        trans_queue.push(output);
-      }
-      branch_stock.clear();
+      score_pending();
     }
 
     // pruning
@@ -209,21 +234,18 @@ void BBS3D::localize() {
       best_score = trans.score;
     } else {
       const int child_level = trans.level - 1;
+      const auto from = branch_stock.size();
       trans.branch(branch_stock, child_level, static_cast<int>(v_rate_), ang_info_vec[child_level].num_division);
+      prune(branch_stock, from);
     }
 
     if (branch_stock.size() >= branch_copy_size_) {
-      const auto transset_output = calc_scores(branch_stock, d_ang_info_vec, best_score);
-      for (const auto& output : transset_output) {
-        if (output.score < best_score) continue;  // pruning
-        trans_queue.push(output);
-      }
-      branch_stock.clear();
+      score_pending();
     }
   }
 
   // Calc localization elapsed time
-  const auto end_time = std::chrono::system_clock::now();
+  const auto end_time = std::chrono::steady_clock::now();
   elapsed_time_ = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count() / 1e6;
 
   // Not localized

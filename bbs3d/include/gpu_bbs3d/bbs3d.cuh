@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <queue>
 #include <chrono>
@@ -24,6 +25,10 @@ struct AngularInfo {
 
 class BBS3D {
 public:
+  using CandidateFilter = std::function<bool(const DiscreteTransformation<float>&)>;
+  // Build the filter once per search from the angular lattice, minimum voxel resolution, and expansion rate.
+  using CandidateFilterFactory = std::function<CandidateFilter(const std::vector<AngularInfo>&, float, int)>;
+
   BBS3D();
   ~BBS3D();
 
@@ -83,6 +88,7 @@ public:
   bool has_localized() { return has_localized_; }
 
   void localize();
+  void localize(const CandidateFilterFactory& make_filter);
 
 private:
   void calc_angular_info(std::vector<AngularInfo>& ang_info_vec);
