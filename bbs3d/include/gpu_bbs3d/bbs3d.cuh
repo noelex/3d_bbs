@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <queue>
@@ -31,6 +32,17 @@ struct WeightedScanLevel {
   int yaws = 0;
   int num_angles = 0;
   float max_translation = 0.0f;
+};
+
+struct WeightedScanCounts {
+  int total;
+  int weighted;
+};
+
+struct LinearScanBounds {
+  int min_x, min_y, min_z;
+  std::uint32_t valid_x, valid_y, valid_z;
+  int cell_offset;
 };
 
 class BBS3D {
@@ -120,13 +132,18 @@ private:
     std::vector<int> host_scores;
     thrust::device_vector<WeightedScanLevel> weighted_levels;
     thrust::device_vector<uint2> weighted_cells;
-    thrust::device_vector<int> weighted_counts;
+    thrust::device_vector<WeightedScanCounts> weighted_counts;
+    int linear_level = -1;
+    thrust::device_vector<uint2> linear_cells;
+    thrust::device_vector<LinearScanBounds> linear_bounds;
   };
 
   void prepare_weighted_scan(
     const std::vector<AngularInfo>& angular_info,
     const thrust::device_vector<AngularInfo>& device_angles,
     ScoreBuffers& buffers);
+
+  void prepare_linear_scan(const std::vector<WeightedScanLevel>& levels, ScoreBuffers& buffers);
 
   void calc_angular_info(std::vector<AngularInfo>& ang_info_vec);
 

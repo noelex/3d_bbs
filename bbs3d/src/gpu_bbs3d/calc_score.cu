@@ -1,7 +1,9 @@
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <new>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <gpu_bbs3d/bbs3d.cuh>
 #include <gpu_bbs3d/voxelmaps.cuh>
@@ -34,14 +36,42 @@ __device__ __forceinline__ Eigen::Matrix3f scoring_rotation(const AngularInfo& i
   return (rz * ry * rx).toRotationMatrix();
 }
 
+__device__ __forceinline__ float quantization_guard(const Eigen::Vector3f& point, float max_translation, float inv_resolution) {
+  // Cover rounding in both rotation evaluations and the translation addition.
+  return 16 * FLT_EPSILON * (max_translation + point.cwiseAbs().sum() * inv_resolution + 1.0f);
+}
+
+__device__ __forceinline__ std::uint32_t linear_index(
+  const DenseVoxelGrid& grid, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+  return (z * grid.height + y) * grid.width + x;
+}
+
+__device__ __forceinline__ bool dense_hit_linear(const DenseVoxelGrid& grid, const std::uint32_t* words, std::uint32_t index) {
+  return (words[grid.word_offset + index / 32] >> (index % 32)) & 1u;
+}
+
 __device__ __forceinline__ bool dense_hit(const DenseVoxelGrid& grid, const std::uint32_t* words, int x, int y, int z) {
   // Unsigned offsets let the extent checks reject coordinates below the grid origin.
   const auto dx = std::uint32_t(x) - std::uint32_t(grid.min_x);
   const auto dy = std::uint32_t(y) - std::uint32_t(grid.min_y);
   const auto dz = std::uint32_t(z) - std::uint32_t(grid.min_z);
   if (dx >= grid.width || dy >= grid.height || dz >= grid.depth) return false;
-  const auto index = (dz * grid.height + dy) * grid.width + dx;
-  return (words[grid.word_offset + index / 32] >> (index % 32)) & 1u;
+  return dense_hit_linear(grid, words, linear_index(grid, dx, dy, dz));
+}
+
+template <bool PruneBelowMinimum, typename HitVoxel>
+__device__ __forceinline__ bool score_weighted_cells(
+  const uint2* cells, int count, int max_misses, HitVoxel hit, int& score, int& misses) {
+  for (int i = 0; i < count; ++i) {
+    const uint2 cell = cells[i];
+    if (hit(cell.x)) {
+      score += cell.y;
+    } else {
+      misses += cell.y;
+      if (PruneBelowMinimum && misses > max_misses) return false;
+    }
+  }
+  return true;
 }
 
 template <int BlockSize>
@@ -54,7 +84,7 @@ __global__ void build_weighted_scan(
   int pitches,
   int yaws,
   uint2* cells,
-  int* counts) {
+  WeightedScanCounts* counts) {
   constexpr int scan_capacity = BlockSize * points_per_thread;
   using Sort = cub::BlockRadixSort<unsigned, BlockSize, points_per_thread>;
   using Scan = cub::BlockScan<int, BlockSize>;
@@ -86,8 +116,7 @@ __global__ void build_weighted_scan(
     const Eigen::Vector3f scaled = (rotation * point) * inv_resolution;
     const Eigen::Vector3f floored = scaled.array().floor();
     // Keep the original point when rounding could move it across a boundary after translation.
-    // The factor covers both dot-product evaluations, including different FMA grouping, and the translation addition.
-    const float guard = 16 * FLT_EPSILON * (max_translation + point.cwiseAbs().sum() * inv_resolution + 1.0f);
+    const float guard = quantization_guard(point, max_translation, inv_resolution);
     const Eigen::Vector3f fraction = scaled - floored;
     if ((fraction.array() <= guard).any() || (fraction.array() >= 1.0f - guard).any() ||
         !(floored.array() >= -coord_bias).all() || !(floored.array() < coord_bias).all()) {
@@ -116,7 +145,23 @@ __global__ void build_weighted_scan(
   }
   int offset, total;
   Scan(scratch.scan).ExclusiveSum(group_count, offset, total);
-  if (threadIdx.x == 0) counts[angle] = total;
+  if (threadIdx.x == 0) {
+    int weighted = total;
+    if (sorted[0] & fallback_flag) {
+      weighted = 0;
+    } else if (sorted[num_points - 1] & fallback_flag) {
+      int begin = 1;
+      int end = num_points - 1;
+      while (begin < end) {
+        const int mid = begin + (end - begin) / 2;
+        if (sorted[mid] & fallback_flag) end = mid;
+        else begin = mid + 1;
+      }
+      // Each fallback key encodes a unique point, so compaction keeps every entry in the suffix.
+      weighted -= num_points - begin;
+    }
+    counts[angle] = {total, weighted};
+  }
   auto* row = cells + angle * scan_capacity;
   for (int i = 0; i < points_per_thread; ++i) {
     if (!weights[i]) continue;
@@ -124,9 +169,68 @@ __global__ void build_weighted_scan(
     row[offset++] = (key & fallback_flag) ? make_uint2(key & ~fallback_flag, 0) : make_uint2(key, weights[i]);
   }
 }
+
+struct ScanExtrema {
+  int min_x, min_y, min_z;
+  int max_x, max_y, max_z;
+};
+
+struct MergeExtrema {
+  __device__ ScanExtrema operator()(const ScanExtrema& a, const ScanExtrema& b) const {
+    return {min(a.min_x, b.min_x), min(a.min_y, b.min_y), min(a.min_z, b.min_z),
+            max(a.max_x, b.max_x), max(a.max_y, b.max_y), max(a.max_z, b.max_z)};
+  }
+};
+
+// Number of positions for the lower end of an inclusive scan interval inside a grid axis.
+__device__ std::uint32_t valid_origin_count(std::uint32_t size, int min_coord, int max_coord) {
+  const auto span = std::uint32_t(max_coord) - std::uint32_t(min_coord);
+  return span < size ? size - span : 0;
+}
+
+template <int BlockSize>
+__global__ void linearize_weighted_scan(
+  const uint2* cells,
+  const WeightedScanCounts* counts,
+  DenseVoxelGrid grid,
+  uint2* linear_cells,
+  LinearScanBounds* bounds) {
+  constexpr int scan_capacity = BlockSize * points_per_thread;
+  using Reduce = cub::BlockReduce<ScanExtrema, BlockSize>;
+  __shared__ typename Reduce::TempStorage scratch;
+  const int angle = blockIdx.x;
+  const int cell_offset = bounds[angle].cell_offset;
+  if (cell_offset < 0) return;
+
+  const auto* row = cells + angle * scan_capacity;
+  auto* out = linear_cells + cell_offset;
+  ScanExtrema extent{INT_MAX, INT_MAX, INT_MAX, INT_MIN, INT_MIN, INT_MIN};
+  for (int i = threadIdx.x; i < counts[angle].weighted; i += BlockSize) {
+    const uint2 cell = row[i];
+    const int x = decode_coord(cell.x);
+    const int y = decode_coord(cell.x >> coord_bits);
+    const int z = decode_coord(cell.x >> (2 * coord_bits));
+    // Keep the offset modulo 2^32. Adding it to a checked candidate base yields the in-grid index.
+    out[i] = make_uint2(linear_index(grid, x, y, z), cell.y);
+    extent = MergeExtrema{}(extent, {x, y, z, x, y, z});
+  }
+  const auto full = Reduce(scratch).Reduce(extent, MergeExtrema{});
+  if (threadIdx.x == 0) {
+    bounds[angle] = {full.min_x, full.min_y, full.min_z,
+                     valid_origin_count(grid.width, full.min_x, full.max_x),
+                     valid_origin_count(grid.height, full.min_y, full.max_y),
+                     valid_origin_count(grid.depth, full.min_z, full.max_z), cell_offset};
+  }
+}
+
+struct LinearScanCache {
+  int level;
+  const uint2* cells;
+  const LinearScanBounds* bounds;
+};
 }  // namespace
 
-template <bool PruneBelowMinimum, bool StopAtEmptyBucket, bool EnableDense, int ScanCapacity = 0>
+template <bool PruneBelowMinimum, bool StopAtEmptyBucket, bool EnableDense, int ScanCapacity = 0, bool EnableLinear = false>
 __global__ void calc_scores_kernel(
   const thrust::device_ptr<Eigen::Vector4i*> multi_buckets_ptrs,
   const thrust::device_ptr<VoxelMapInfo> voxelmap_info_ptr,
@@ -140,7 +244,8 @@ __global__ void calc_scores_kernel(
   const std::uint32_t* dense_words,
   const WeightedScanLevel* weighted_levels,
   const uint2* weighted_cells,
-  const int* weighted_counts) {
+  const WeightedScanCounts* weighted_counts,
+  LinearScanCache linear) {
   const size_t pose_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (pose_index >= transset_size) {
     return;
@@ -160,30 +265,40 @@ __global__ void calc_scores_kernel(
     const auto& metadata = weighted_levels[trans.level];
     const int angle = metadata.first_angle + (trans.roll * metadata.pitches + trans.pitch) * metadata.yaws + trans.yaw;
     const auto* cells = weighted_cells + angle * ScanCapacity;
-    const int count = weighted_counts[angle];
+    const auto counts = weighted_counts[angle];
     int score = 0;
     int misses = 0;
-    int queried = 0;
-    for (; queried < count; ++queried) {
-      const uint2 cell = cells[queried];
-      if (cell.y == 0) break;
-      const int x = decode_coord(cell.x) + trans.x;
-      const int y = decode_coord(cell.x >> coord_bits) + trans.y;
-      const int z = decode_coord(cell.x >> (2 * coord_bits)) + trans.z;
-      if (dense_hit(dense, dense_words, x, y, z)) {
-        score += cell.y;
-      } else {
-        misses += cell.y;
-        if (PruneBelowMinimum && misses > max_misses) {
-          scores[pose_index] = -1;
-          return;
-        }
+    const uint2* linear_row = nullptr;
+    std::uint32_t linear_base = 0;
+    if (EnableLinear && trans.level == linear.level) {
+      const auto& bounds = linear.bounds[angle - metadata.first_angle];
+      const auto x = std::uint32_t(trans.x) - std::uint32_t(dense.min_x);
+      const auto y = std::uint32_t(trans.y) - std::uint32_t(dense.min_y);
+      const auto z = std::uint32_t(trans.z) - std::uint32_t(dense.min_z);
+      if (bounds.cell_offset >= 0 && x + std::uint32_t(bounds.min_x) < bounds.valid_x &&
+          y + std::uint32_t(bounds.min_y) < bounds.valid_y && z + std::uint32_t(bounds.min_z) < bounds.valid_z) {
+        linear_row = linear.cells + bounds.cell_offset;
+        linear_base = linear_index(dense, x, y, z);
       }
     }
-    if (queried < count) {
+    const auto linear_hit = [&](unsigned offset) { return dense_hit_linear(dense, dense_words, linear_base + offset); };
+    const auto checked_hit = [&](unsigned key) {
+      const int x = decode_coord(key) + trans.x;
+      const int y = decode_coord(key >> coord_bits) + trans.y;
+      const int z = decode_coord(key >> (2 * coord_bits)) + trans.z;
+      return dense_hit(dense, dense_words, x, y, z);
+    };
+    const bool viable = linear_row
+      ? score_weighted_cells<PruneBelowMinimum>(linear_row, counts.weighted, max_misses, linear_hit, score, misses)
+      : score_weighted_cells<PruneBelowMinimum>(cells, counts.weighted, max_misses, checked_hit, score, misses);
+    if (!viable) {
+      scores[pose_index] = -1;
+      return;
+    }
+    if (counts.weighted < counts.total) {
       const Eigen::Matrix3f rotation = scoring_rotation(ang_info, trans.roll, trans.pitch, trans.yaw);
-      for (; queried < count; ++queried) {
-        const auto& point = thrust::raw_pointer_cast(points_ptr)[cells[queried].x];
+      for (int i = counts.weighted; i < counts.total; ++i) {
+        const auto& point = thrust::raw_pointer_cast(points_ptr)[cells[i].x];
         const Eigen::Vector3f transed_point = rotation * point + translation;
         const Eigen::Vector3i coord = (transed_point.array() * voxelmap_info.inv_res).floor().cast<int>();
         if (dense_hit(dense, dense_words, coord.x(), coord.y(), coord.z())) {
@@ -246,6 +361,18 @@ __global__ void calc_scores_kernel(
   scores[pose_index] = score;
 }
 
+namespace {
+template <int ScanCapacity>
+auto weighted_score_kernel(bool prune, bool linear) {
+  if (linear) {
+    return prune ? calc_scores_kernel<true, true, true, ScanCapacity, true>
+                 : calc_scores_kernel<false, true, true, ScanCapacity, true>;
+  }
+  return prune ? calc_scores_kernel<true, true, true, ScanCapacity>
+               : calc_scores_kernel<false, true, true, ScanCapacity>;
+}
+}  // namespace
+
 bool BBS3D::calc_scores(
   const CandidateRange* ranges,
   std::size_t range_count,
@@ -254,8 +381,20 @@ bool BBS3D::calc_scores(
   int minimum_score,
   ScoreBuffers& buffers) {
   if (buffers.candidates.size() < candidate_count) {
-    buffers.candidates.resize(candidate_count);
-    buffers.scores.resize(candidate_count);
+    const auto resize_device_buffers = [&buffers, candidate_count] {
+      buffers.candidates.resize(candidate_count);
+      buffers.scores.resize(candidate_count);
+    };
+    try {
+      resize_device_buffers();
+    } catch (const std::bad_alloc&) {
+      if (buffers.linear_level < 0) throw;
+      // Give the required scoring buffers priority over the optional linear cache.
+      buffers.linear_level = -1;
+      thrust::device_vector<uint2>().swap(buffers.linear_cells);
+      thrust::device_vector<LinearScanBounds>().swap(buffers.linear_bounds);
+      resize_device_buffers();
+    }
     buffers.host_scores.resize(candidate_count);
   }
   const auto finish_batch = [this](cudaError_t status) {
@@ -290,16 +429,13 @@ bool BBS3D::calc_scores(
          ? (stop_at_empty_bucket ? calc_scores_kernel<true, true, false> : calc_scores_kernel<true, false, false>)
          : (stop_at_empty_bucket ? calc_scores_kernel<false, true, false> : calc_scores_kernel<false, false, false>));
   if (!buffers.weighted_cells.empty()) {
-    if (src_points_.size() <= small_scan_capacity) {
-      score_kernel = minimum_score > 0
-        ? calc_scores_kernel<true, true, true, small_scan_capacity>
-        : calc_scores_kernel<false, true, true, small_scan_capacity>;
-    } else {
-      score_kernel = minimum_score > 0
-        ? calc_scores_kernel<true, true, true, large_scan_capacity>
-        : calc_scores_kernel<false, true, true, large_scan_capacity>;
-    }
+    const bool use_linear = buffers.linear_level >= 0;
+    score_kernel = src_points_.size() <= small_scan_capacity
+      ? weighted_score_kernel<small_scan_capacity>(minimum_score > 0, use_linear)
+      : weighted_score_kernel<large_scan_capacity>(minimum_score > 0, use_linear);
   }
+  const LinearScanCache linear{buffers.linear_level, thrust::raw_pointer_cast(buffers.linear_cells.data()),
+                               thrust::raw_pointer_cast(buffers.linear_bounds.data())};
   score_kernel<<<num_blocks, block_size, 0, stream>>>(
     voxelmaps_ptr_->d_multi_buckets_ptrs_.data(),
     voxelmaps_ptr_->d_voxelmaps_info_.data(),
@@ -313,7 +449,8 @@ bool BBS3D::calc_scores(
     thrust::raw_pointer_cast(voxelmaps_ptr_->d_dense_words_.data()),
     thrust::raw_pointer_cast(buffers.weighted_levels.data()),
     thrust::raw_pointer_cast(buffers.weighted_cells.data()),
-    thrust::raw_pointer_cast(buffers.weighted_counts.data()));
+    thrust::raw_pointer_cast(buffers.weighted_counts.data()),
+    linear);
   const auto launch_status = cudaGetLastError();
   if (launch_status != cudaSuccess) return finish_batch(launch_status);
 
@@ -372,7 +509,7 @@ void BBS3D::prepare_weighted_scan(
     // Publish the optional cache only after its CUDA work succeeds.
     thrust::device_vector<WeightedScanLevel> device_levels(levels.size());
     thrust::device_vector<uint2> cells(num_angles * scan_capacity);
-    thrust::device_vector<int> counts(num_angles);
+    thrust::device_vector<WeightedScanCounts> counts(num_angles);
     auto status = cudaMemcpyAsync(
       thrust::raw_pointer_cast(device_levels.data()), levels.data(), sizeof(levels[0]) * levels.size(), cudaMemcpyHostToDevice, stream);
     const auto build = small_scan ? build_weighted_scan<small_block_size> : build_weighted_scan<large_block_size>;
@@ -401,6 +538,78 @@ void BBS3D::prepare_weighted_scan(
     buffers.weighted_counts.swap(counts);
   } catch (const std::bad_alloc&) {
     // Keep the original scoring path if the optional cache does not fit in device memory.
+    return;
+  }
+  prepare_linear_scan(levels, buffers);
+}
+
+void BBS3D::prepare_linear_scan(const std::vector<WeightedScanLevel>& levels, ScoreBuffers& buffers) {
+  const auto weighted_bytes = buffers.weighted_cells.size() * sizeof(uint2) +
+                              buffers.weighted_counts.size() * sizeof(WeightedScanCounts) +
+                              buffers.weighted_levels.size() * sizeof(WeightedScanLevel);
+  if (weighted_bytes >= max_cache_bytes) return;
+  const auto available_bytes = max_cache_bytes - weighted_bytes;
+  const bool small_scan = src_points_.size() <= small_scan_capacity;
+  const int block_size = small_scan ? small_block_size : large_block_size;
+  const int scan_capacity = block_size * points_per_thread;
+
+  try {
+    // Prefer the finest weighted level between the leaves and roots.
+    for (std::size_t level = 1; level + 1 < levels.size(); ++level) {
+      const auto& layout = levels[level];
+      if (layout.first_angle < 0) continue;
+      const auto bounds_bytes = std::size_t(layout.num_angles) * sizeof(LinearScanBounds);
+      if (bounds_bytes >= available_bytes) continue;
+      const auto max_entries = (available_bytes - bounds_bytes) / sizeof(uint2);
+
+      const auto* counts = thrust::raw_pointer_cast(buffers.weighted_counts.data()) + layout.first_angle;
+      std::vector<WeightedScanCounts> host_counts(layout.num_angles);
+      const auto counts_status = cudaMemcpyAsync(host_counts.data(), counts, host_counts.size() * sizeof(WeightedScanCounts),
+                                                 cudaMemcpyDeviceToHost, stream);
+      const auto counts_sync = cudaStreamSynchronize(stream);
+      check_error << counts_status;
+      check_error << counts_sync;
+      if (counts_status != cudaSuccess || counts_sync != cudaSuccess) return;
+
+      // Cache only the weighted prefix. Fallback points are still scored from the original row.
+      std::vector<LinearScanBounds> host_bounds(layout.num_angles);
+      std::size_t entries = 0;
+      for (int angle = 0; angle < layout.num_angles; ++angle) {
+        auto& bounds = host_bounds[angle];
+        bounds.cell_offset = -1;
+        const int count = host_counts[angle].weighted;
+        if (count <= 0 || entries + count > max_entries) continue;
+        bounds.cell_offset = static_cast<int>(entries);
+        entries += count;
+      }
+      if (entries == 0) continue;
+
+      thrust::device_vector<uint2> cells(entries);
+      thrust::device_vector<LinearScanBounds> bounds(layout.num_angles);
+      auto status = cudaMemcpyAsync(thrust::raw_pointer_cast(bounds.data()), host_bounds.data(), bounds_bytes,
+                                    cudaMemcpyHostToDevice, stream);
+      if (status == cudaSuccess) {
+        const auto linearize = small_scan ? linearize_weighted_scan<small_block_size> : linearize_weighted_scan<large_block_size>;
+        linearize<<<layout.num_angles, block_size, 0, stream>>>(
+          thrust::raw_pointer_cast(buffers.weighted_cells.data()) + std::size_t(layout.first_angle) * scan_capacity,
+          counts,
+          voxelmaps_ptr_->voxelmaps_info_[level].dense,
+          thrust::raw_pointer_cast(cells.data()),
+          thrust::raw_pointer_cast(bounds.data()));
+        status = cudaGetLastError();
+      }
+      const auto sync_status = cudaStreamSynchronize(stream);
+      check_error << status;
+      check_error << sync_status;
+      if (status != cudaSuccess || sync_status != cudaSuccess) return;
+
+      buffers.linear_cells.swap(cells);
+      buffers.linear_bounds.swap(bounds);
+      buffers.linear_level = static_cast<int>(level);
+      return;
+    }
+  } catch (const std::bad_alloc&) {
+    // Preserve the weighted cache if the optional linear cache cannot be allocated.
   }
 }
 
