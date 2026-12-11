@@ -1,3 +1,4 @@
+#include <tuple>
 #include <gpu_bbs3d/voxelmaps.cuh>
 #include <gpu_bbs3d/bbs3d.cuh>
 #include <gpu_bbs3d/stream_manager/check_error.cuh>
@@ -152,6 +153,10 @@ void BBS3D::localize() {
 }
 
 void BBS3D::localize(const CandidateFilterFactory& make_filter) {
+  localize(make_filter, {});
+}
+
+void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose) {
   using Clock = std::chrono::steady_clock;
   const auto start_time = Clock::now();
   const auto time_limit = start_time + timeout_duration_;
@@ -172,6 +177,7 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
   const int score_threshold = std::floor(src_points_.size() * score_threshold_percentage_);
   int best_score = score_threshold;
   DiscreteTransformation<float> best_trans(best_score);
+  std::vector<DiscreteTransformation<float>> tied_leaves;
 
   const int max_level = voxelmaps_ptr_->get_max_level();
   std::vector<AngularInfo> ang_info_vec(max_level + 1);
@@ -278,6 +284,10 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
       continue;
     }
     if (trans.is_leaf()) {
+      if (select_tied_pose && trans.score > score_threshold) {
+        if (trans.score > best_score) tied_leaves.clear();
+        tied_leaves.push_back(trans);
+      }
       best_trans = trans;
       best_score = trans.score;
     } else {
@@ -302,12 +312,32 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
     }
   }
 
-  update_timing();
-  if (best_score <= score_threshold || has_timed_out_) return;
+  const auto deadline = use_timeout_ ? time_limit : Clock::time_point::max();
+  if (best_score > score_threshold && (!use_timeout_ || Clock::now() < deadline)) {
+    const float min_res = voxelmaps_ptr_->get_min_res();
+    const auto& angles = ang_info_vec[0];
+    if (tied_leaves.size() > 1) {
+      const auto key = [](const auto& t) { return std::tie(t.x, t.y, t.z, t.roll, t.pitch, t.yaw); };
+      std::sort(tied_leaves.begin(), tied_leaves.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
+      std::vector<Eigen::Matrix4f> poses;
+      poses.reserve(tied_leaves.size());
+      for (auto& leaf : tied_leaves) {
+        if (use_timeout_ && Clock::now() >= deadline) break;
+        poses.push_back(leaf.create_matrix(min_res, angles.rpy_res, angles.min_rpy));
+      }
+      if (poses.size() == tied_leaves.size()) {
+        const auto selected = select_tied_pose(poses, src_points_, deadline);
+        global_pose_ = poses[selected < poses.size() ? selected : 0];
+      }
+    } else {
+      global_pose_ = best_trans.create_matrix(min_res, angles.rpy_res, angles.min_rpy);
+    }
+  }
 
-  const float min_res = voxelmaps_ptr_->get_min_res();
-  global_pose_ = best_trans.create_matrix(min_res, ang_info_vec[0].rpy_res, ang_info_vec[0].min_rpy);
-  best_score_ = best_score;
-  has_localized_ = true;
+  update_timing();
+  if (best_score > score_threshold && !has_timed_out_) {
+    best_score_ = best_score;
+    has_localized_ = true;
+  }
 }
 }  // namespace gpu

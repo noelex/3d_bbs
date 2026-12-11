@@ -38,6 +38,9 @@ public:
   using CandidateFilter = std::function<bool(const DiscreteTransformation<float>&)>;
   // Build the filter once per search from the angular lattice, minimum voxel resolution, and expansion rate.
   using CandidateFilterFactory = std::function<CandidateFilter(const std::vector<AngularInfo>&, float, int)>;
+  // Select an index from the highest-score poses, presented in a fixed order.
+  using TiedPoseSelector =
+    std::function<size_t(const std::vector<Eigen::Matrix4f>&, const std::vector<Eigen::Vector3f>&, std::chrono::steady_clock::time_point)>;
 
   BBS3D();
   ~BBS3D();
@@ -99,6 +102,7 @@ public:
 
   void localize();
   void localize(const CandidateFilterFactory& make_filter);
+  void localize(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose);
 
 private:
   struct CandidateRange {
