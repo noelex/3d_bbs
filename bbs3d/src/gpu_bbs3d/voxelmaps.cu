@@ -1,6 +1,7 @@
 #include <gpu_bbs3d/voxelmaps.cuh>
 #include <gpu_bbs3d/stream_manager/check_error.cuh>
 
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -51,17 +52,30 @@ void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, con
   std::vector<Buckets> multi_buckets(multi_buckets_size);
   std::vector<DenseVoxelGrid> dense_grids(multi_buckets_size);
   std::vector<std::uint32_t> dense_words;
+  std::vector<Eigen::Vector3i> coords;
 
+  const float coarsest_resolution = std::ldexp(min_level_res_, max_level_);
+  bool reuse_occupancy = v_rate == 2 && max_level_ > 0 && min_level_res_ > 0.0f && std::isfinite(coarsest_resolution);
+  const float negative_normal_limit = -std::numeric_limits<float>::min() * coarsest_resolution;
   float resolution = min_level_res_;
   for (int i = 0; i < multi_buckets_size; i++) {
     UnorderedVoxelMap unordered_voxelmap;
-    std::vector<Eigen::Vector3i> coords(points.size());
-    std::transform(points.begin(), points.end(), coords.begin(), [&](const Eigen::Vector3f& point) {
-      return (point.array() / resolution).floor().cast<int>();
-    });
+    if (i == 0 || !reuse_occupancy) {
+      coords.resize(points.size());
+      std::transform(points.begin(), points.end(), coords.begin(), [&](const Eigen::Vector3f& point) {
+        // Requantize each layer if a tiny negative coordinate could round to zero at a coarser resolution.
+        if (reuse_occupancy && ((point.array() < 0.0f) && (point.array() > negative_normal_limit)).any()) {
+          reuse_occupancy = false;
+        }
+        return (point.array() / resolution).floor().cast<int>();
+      });
+    }
 
+    const bool build_parents = reuse_occupancy && i < max_level_;
+    std::size_t parent_count = 0;
     // 0: empty, 1: voxel, -1: neighbor
-    for (const auto& coord : coords) {
+    for (std::size_t j = 0; j < coords.size(); ++j) {
+      const Eigen::Vector3i coord = coords[j];
       if (unordered_voxelmap.count(coord) == 0) {
         // if the coord is not in the map
         unordered_voxelmap[coord] = 1;
@@ -73,6 +87,10 @@ void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, con
         continue;
       }
 
+      if (build_parents) {
+        // Compact the true occupied cells in first-occurrence order. Each level expands its own neighbors.
+        coords[parent_count++] = coord.unaryExpr([](int x) { return x / 2 - (x % 2 < 0); });
+      }
       const auto neighbor_coords = create_neighbor_coords(coord);
       for (const auto& neighbor_coord : neighbor_coords) {
         if (unordered_voxelmap.count(neighbor_coord) == 0) {
@@ -81,6 +99,7 @@ void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, con
         }
       }
     }
+    if (build_parents) coords.resize(parent_count);
 
     auto buckets = create_hash_buckets(unordered_voxelmap);
     // Use the same occupied cells as the hash scorer, including its neighbor cells and any insertion losses.
