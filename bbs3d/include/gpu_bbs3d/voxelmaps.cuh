@@ -10,12 +10,19 @@
 #include <thrust/device_vector.h>
 
 namespace gpu {
+struct DenseVoxelGrid {
+  int min_x, min_y, min_z;
+  std::uint32_t width, height, depth;
+  std::uint32_t word_offset;
+};
+
 struct VoxelMapInfo {
   int num_buckets;
   int max_bucket_scan_count;
   std::uint32_t bucket_count_reciprocal;
   float res;
   float inv_res;
+  DenseVoxelGrid dense;
 };
 
 __host__ __device__ inline std::uint32_t voxel_hash(int x, int y, int z) {
@@ -59,6 +66,7 @@ public:
   int get_max_bucket_scan_count() const { return max_bucket_scan_count_; }
 
   bool can_stop_at_empty_bucket() const { return stop_at_empty_bucket_; }
+  bool has_dense_levels() const { return !d_dense_words_.empty(); }
 
   void create_voxelmaps(const std::vector<Eigen::Vector3f>& points, const int v_rate, cudaStream_t stream);
 
@@ -68,6 +76,12 @@ private:
   std::vector<Eigen::Vector3i> create_neighbor_coords(const Eigen::Vector3i& vec);
 
   Buckets create_hash_buckets(const UnorderedVoxelMap& unordered_voxelmap);
+  void upload_voxelmaps(
+    const std::vector<Buckets>& multi_buckets,
+    const std::vector<DenseVoxelGrid>& dense_grids,
+    const std::vector<std::uint32_t>& dense_words,
+    int v_rate,
+    cudaStream_t stream);
 
 public:
   std::vector<DeviceBuckets> d_multi_buckets_;
@@ -75,6 +89,7 @@ public:
 
   std::vector<VoxelMapInfo> voxelmaps_info_;
   thrust::device_vector<VoxelMapInfo> d_voxelmaps_info_;
+  thrust::device_vector<std::uint32_t> d_dense_words_;
 
 private:
   float min_level_res_;

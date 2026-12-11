@@ -1,10 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <iostream>
 #include <queue>
 #include <chrono>
+#include <vector>
 #include <Eigen/Dense>
 
 #include <discrete_transformation/discrete_transformation.hpp>
@@ -21,6 +23,14 @@ struct AngularInfo {
   Eigen::Vector3i num_division;
   Eigen::Vector3f rpy_res;
   Eigen::Vector3f min_rpy;
+};
+
+struct WeightedScanLevel {
+  int first_angle = -1;
+  int pitches = 0;
+  int yaws = 0;
+  int num_angles = 0;
+  float max_translation = 0.0f;
 };
 
 class BBS3D {
@@ -91,14 +101,37 @@ public:
   void localize(const CandidateFilterFactory& make_filter);
 
 private:
+  struct CandidateRange {
+    const DiscreteTransformation<float>* data;
+    std::size_t size;
+    std::size_t offset;
+  };
+
+  struct ScoreBuffers {
+    thrust::device_vector<DiscreteTransformation<float>> candidates;
+    thrust::device_vector<int> scores;
+    std::vector<int> host_scores;
+    thrust::device_vector<WeightedScanLevel> weighted_levels;
+    thrust::device_vector<uint2> weighted_cells;
+    thrust::device_vector<int> weighted_counts;
+  };
+
+  void prepare_weighted_scan(
+    const std::vector<AngularInfo>& angular_info,
+    const thrust::device_vector<AngularInfo>& device_angles,
+    ScoreBuffers& buffers);
+
   void calc_angular_info(std::vector<AngularInfo>& ang_info_vec);
 
   std::vector<DiscreteTransformation<float>> create_init_transset(const AngularInfo& init_ang_info);
 
-  std::vector<DiscreteTransformation<float>> calc_scores(
-    const std::vector<DiscreteTransformation<float>>& h_transset,
+  bool calc_scores(
+    const CandidateRange* ranges,
+    std::size_t range_count,
+    std::size_t candidate_count,
     thrust::device_vector<AngularInfo>& d_ang_info_vec,
-    int minimum_score);
+    int minimum_score,
+    ScoreBuffers& buffers);
 
   // pcd iof
   bool load_voxel_params(const std::string& voxelmaps_folder_path);

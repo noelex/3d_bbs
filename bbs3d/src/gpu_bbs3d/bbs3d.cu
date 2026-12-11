@@ -155,6 +155,11 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
   using Clock = std::chrono::steady_clock;
   const auto start_time = Clock::now();
   const auto time_limit = start_time + timeout_duration_;
+  const auto update_timing = [&] {
+    const auto end_time = Clock::now();
+    elapsed_time_ = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+    has_timed_out_ = use_timeout_ && end_time >= time_limit;
+  };
   has_timed_out_ = false;
   has_localized_ = false;
   best_score_ = 0;
@@ -179,48 +184,93 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
       candidates.end());
   };
   thrust::device_vector<AngularInfo> d_ang_info_vec(ang_info_vec.size());
-  check_error << cudaMemcpyAsync(
+  const auto angle_upload_status = cudaMemcpyAsync(
     thrust::raw_pointer_cast(d_ang_info_vec.data()),
     ang_info_vec.data(),
     sizeof(AngularInfo) * ang_info_vec.size(),
     cudaMemcpyHostToDevice,
     stream);
+  if (angle_upload_status != cudaSuccess) {
+    check_error << angle_upload_status;
+    update_timing();
+    return;
+  }
 
+  ScoreBuffers score_buffers;
   std::priority_queue<DiscreteTransformation<float>> trans_queue;
   {
     auto roots = create_init_transset(ang_info_vec[max_level]);
     prune(roots, 0);
     if (!roots.empty() && (!use_timeout_ || Clock::now() < time_limit)) {
-      // Score every root exactly to preserve the initial heap order for tied scores.
-      const auto scored = calc_scores(roots, d_ang_info_vec, 0);
-      trans_queue = decltype(trans_queue)(scored.begin(), scored.end());
+      prepare_weighted_scan(ang_info_vec, d_ang_info_vec, score_buffers);
+      if (!use_timeout_ || Clock::now() < time_limit) {
+        // Score every root exactly to preserve the initial heap order for tied scores.
+        const CandidateRange range{roots.data(), roots.size(), 0};
+        if (!calc_scores(&range, 1, roots.size(), d_ang_info_vec, 0, score_buffers)) {
+          update_timing();
+          return;
+        }
+        for (std::size_t i = 0; i < roots.size(); ++i) {
+          roots[i].score = score_buffers.host_scores[i];
+        }
+        trans_queue = decltype(trans_queue)(roots.begin(), roots.end());
+      }
     }
   }
 
-  std::vector<DiscreteTransformation<float>> branch_stock;
-  branch_stock.reserve(branch_copy_size_);
-  const auto score_pending = [&] {
-    const auto output = calc_scores(branch_stock, d_ang_info_vec, best_score);
-    for (const auto& candidate : output) {
-      if (candidate.score >= best_score) trans_queue.push(candidate);
-    }
-    branch_stock.clear();
+  struct GeneratedRange {
+    int level;
+    std::size_t begin;
+    std::size_t end;
   };
-  while (!trans_queue.empty() || !branch_stock.empty()) {
+  // The roots have already been scored. Later candidates occupy levels below max_level.
+  std::vector<std::vector<DiscreteTransformation<float>>> pending_by_level(max_level);
+  std::vector<CandidateRange> level_ranges(max_level);
+  std::vector<GeneratedRange> generation_order;
+  std::size_t pending_count = 0;
+  const auto score_pending = [&] {
+    std::size_t offset = 0;
+    for (std::size_t level = 0; level < pending_by_level.size(); ++level) {
+      const auto& candidates = pending_by_level[level];
+      level_ranges[level] = {candidates.data(), candidates.size(), offset};
+      offset += candidates.size();
+    }
+    if (!calc_scores(level_ranges.data(), level_ranges.size(), pending_count, d_ang_info_vec, best_score, score_buffers)) {
+      update_timing();
+      return false;
+    }
+    // Read the level-ordered scores in generation order so score ties enter the heap as before.
+    for (const auto& range : generation_order) {
+      auto& candidates = pending_by_level[range.level];
+      const auto* scores = score_buffers.host_scores.data() + level_ranges[range.level].offset;
+      for (std::size_t i = range.begin; i < range.end; ++i) {
+        const int score = scores[i];
+        if (score >= best_score) {
+          candidates[i].score = score;
+          trans_queue.push(candidates[i]);
+        }
+      }
+    }
+    for (auto& candidates : pending_by_level) candidates.clear();
+    generation_order.clear();
+    pending_count = 0;
+    return true;
+  };
+  while (!trans_queue.empty() || pending_count != 0) {
     if (use_timeout_ && Clock::now() >= time_limit) break;
 
     // The last expanded candidate can leave a partial batch to score.
     if (trans_queue.empty()) {
-      score_pending();
+      if (!score_pending()) return;
       continue;
     }
 
     auto trans = trans_queue.top();
     trans_queue.pop();
 
-    // Calculate remaining branch_stock when queue is empty
-    if (trans_queue.empty() && !branch_stock.empty()) {
-      score_pending();
+    // Score the pending batch when the popped candidate empties the heap.
+    if (trans_queue.empty() && pending_count != 0) {
+      if (!score_pending()) return;
     }
 
     // pruning
@@ -232,25 +282,30 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
       best_score = trans.score;
     } else {
       const int child_level = trans.level - 1;
-      const auto from = branch_stock.size();
-      trans.branch(branch_stock, child_level, static_cast<int>(v_rate_), ang_info_vec[child_level].num_division);
-      prune(branch_stock, from);
+      auto& candidates = pending_by_level[child_level];
+      const auto from = candidates.size();
+      trans.branch(candidates, child_level, static_cast<int>(v_rate_), ang_info_vec[child_level].num_division);
+      prune(candidates, from);
+      const auto end = candidates.size();
+      pending_count += end - from;
+      if (end != from) {
+        if (!generation_order.empty() && generation_order.back().level == child_level) {
+          generation_order.back().end = end;
+        } else {
+          generation_order.push_back({child_level, from, end});
+        }
+      }
     }
 
-    if (branch_stock.size() >= branch_copy_size_) {
-      score_pending();
+    if (pending_count != 0 && pending_count >= static_cast<std::size_t>(branch_copy_size_)) {
+      if (!score_pending()) return;
     }
   }
 
-  const auto end_time = Clock::now();
-  elapsed_time_ = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-  has_timed_out_ = use_timeout_ && end_time >= time_limit;
+  update_timing();
+  if (best_score <= score_threshold || has_timed_out_) return;
 
-  if (best_score == score_threshold || has_timed_out_) {
-    return;
-  }
-
-  float min_res = voxelmaps_ptr_->get_min_res();
+  const float min_res = voxelmaps_ptr_->get_min_res();
   global_pose_ = best_trans.create_matrix(min_res, ang_info_vec[0].rpy_res, ang_info_vec[0].min_rpy);
   best_score_ = best_score;
   has_localized_ = true;

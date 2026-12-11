@@ -2,8 +2,45 @@
 #include <gpu_bbs3d/stream_manager/check_error.cuh>
 
 #include <limits>
+#include <utility>
 
 namespace gpu {
+namespace {
+constexpr float dense_min_resolution = 1.0f;
+constexpr std::uint64_t dense_max_voxels = 1ull << 27;  // One bit per voxel, at most 16 MiB per level.
+
+bool try_build_dense_grid(const VoxelMaps::Buckets& buckets, DenseVoxelGrid& grid, std::vector<std::uint32_t>& words) {
+  Eigen::Vector3i min = Eigen::Vector3i::Constant(std::numeric_limits<int>::max());
+  Eigen::Vector3i max = Eigen::Vector3i::Constant(std::numeric_limits<int>::lowest());
+  for (const auto& bucket : buckets) {
+    if (bucket.w() != 1) continue;
+    min = min.cwiseMin(bucket.head<3>());
+    max = max.cwiseMax(bucket.head<3>());
+  }
+  if ((min.array() > max.array()).any()) return false;
+
+  const auto width = std::uint64_t(std::int64_t(max.x()) - min.x() + 1);
+  const auto height = std::uint64_t(std::int64_t(max.y()) - min.y() + 1);
+  const auto depth = std::uint64_t(std::int64_t(max.z()) - min.z() + 1);
+  if (width > dense_max_voxels / height || width * height > dense_max_voxels / depth) return false;
+  const auto word_count = (width * height * depth + 31) / 32;
+  if (word_count * sizeof(std::uint32_t) >= buckets.size() * sizeof(Eigen::Vector4i)) return false;
+  if (words.size() > std::numeric_limits<std::uint32_t>::max() - word_count) return false;
+
+  const auto offset = static_cast<std::uint32_t>(words.size());
+  words.resize(words.size() + word_count, 0);
+  for (const auto& bucket : buckets) {
+    if (bucket.w() != 1) continue;
+    const auto x = std::uint64_t(std::int64_t(bucket.x()) - min.x());
+    const auto y = std::uint64_t(std::int64_t(bucket.y()) - min.y());
+    const auto z = std::uint64_t(std::int64_t(bucket.z()) - min.z());
+    const auto index = (z * height + y) * width + x;
+    words[offset + index / 32] |= std::uint32_t{1} << (index % 32);
+  }
+  grid = {min.x(), min.y(), min.z(), std::uint32_t(width), std::uint32_t(height), std::uint32_t(depth), offset};
+  return true;
+}
+}  // namespace
 
 VoxelMaps::VoxelMaps() : min_level_res_(1.0f), max_level_(6), max_bucket_scan_count_(10) {}
 
@@ -12,6 +49,8 @@ VoxelMaps::~VoxelMaps() {}
 void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, const int v_rate, cudaStream_t stream) {
   const int multi_buckets_size = max_level_ + 1;
   std::vector<Buckets> multi_buckets(multi_buckets_size);
+  std::vector<DenseVoxelGrid> dense_grids(multi_buckets_size);
+  std::vector<std::uint32_t> dense_words;
 
   float resolution = min_level_res_;
   for (int i = 0; i < multi_buckets_size; i++) {
@@ -43,14 +82,17 @@ void VoxelMaps::create_voxelmaps(const std::vector<Eigen::Vector3f>& points, con
       }
     }
 
-    const Buckets& buckets = create_hash_buckets(unordered_voxelmap);
-    multi_buckets[i] = buckets;
+    auto buckets = create_hash_buckets(unordered_voxelmap);
+    // Use the same occupied cells as the hash scorer, including its neighbor cells and any insertion losses.
+    if (resolution < dense_min_resolution || !try_build_dense_grid(buckets, dense_grids[i], dense_words)) {
+      multi_buckets[i] = std::move(buckets);
+    }
 
     resolution = resolution * v_rate;
   }
 
   // host to device
-  set_buckets_on_device(multi_buckets, v_rate, stream);
+  upload_voxelmaps(multi_buckets, dense_grids, dense_words, v_rate, stream);
   // Insertion takes the first empty bucket in the lookup's probe sequence.
   stop_at_empty_bucket_ = true;
 }
@@ -69,6 +111,8 @@ std::vector<Eigen::Vector3i> VoxelMaps::create_neighbor_coords(const Eigen::Vect
 }
 
 VoxelMaps::Buckets VoxelMaps::create_hash_buckets(const UnorderedVoxelMap& unordered_voxelmap) {
+  if (unordered_voxelmap.empty()) return {};
+
   // Loop until the success rate exceeds the threshold
   std::vector<Eigen::Vector4i> buckets;
   for (int num_buckets = unordered_voxelmap.size(); num_buckets <= unordered_voxelmap.size() * 16; num_buckets *= 2) {
@@ -103,49 +147,66 @@ VoxelMaps::Buckets VoxelMaps::create_hash_buckets(const UnorderedVoxelMap& unord
 }
 
 void VoxelMaps::set_buckets_on_device(const std::vector<Buckets>& multi_buckets, const int v_rate, cudaStream_t stream) {
+  upload_voxelmaps(multi_buckets, {}, {}, v_rate, stream);
   // Uploaded bucket arrays need not have been built using first-empty insertion.
   stop_at_empty_bucket_ = false;
+}
+
+void VoxelMaps::upload_voxelmaps(
+  const std::vector<Buckets>& multi_buckets,
+  const std::vector<DenseVoxelGrid>& dense_grids,
+  const std::vector<std::uint32_t>& dense_words,
+  int v_rate,
+  cudaStream_t stream) {
+  d_multi_buckets_.clear();
   d_multi_buckets_.resize(multi_buckets.size());
   voxelmaps_info_.resize(multi_buckets.size());
 
+  std::vector<Eigen::Vector4i*> ptrs(multi_buckets.size(), nullptr);
   float resolution = min_level_res_;
-  for (int i = 0; i < multi_buckets.size(); i++) {
+  for (size_t i = 0; i < multi_buckets.size(); ++i) {
     const int buckets_size = multi_buckets[i].size();
-    const int buckets_datasize = sizeof(Eigen::Vector4i) * buckets_size;
-    DeviceBuckets d_buckets(buckets_size);
-    check_error
-      << cudaMemcpyAsync(thrust::raw_pointer_cast(d_buckets.data()), multi_buckets[i].data(), buckets_datasize, cudaMemcpyHostToDevice, stream);
-    d_multi_buckets_[i] = d_buckets;
+    if (buckets_size > 0) {
+      auto& d_buckets = d_multi_buckets_[i];
+      d_buckets.resize(buckets_size);
+      ptrs[i] = thrust::raw_pointer_cast(d_buckets.data());
+      check_error << cudaMemcpyAsync(ptrs[i], multi_buckets[i].data(), sizeof(Eigen::Vector4i) * buckets_size, cudaMemcpyHostToDevice, stream);
+    }
 
-    // create voxel map info
-    VoxelMapInfo info;
+    VoxelMapInfo info{};
     info.res = resolution;
     info.inv_res = 1.0f / resolution;
     info.max_bucket_scan_count = buckets_size > 0 ? max_bucket_scan_count_ : 0;
     info.num_buckets = buckets_size;
     info.bucket_count_reciprocal = buckets_size > 0 ? std::numeric_limits<std::uint32_t>::max() / buckets_size : 0;
+    if (!dense_grids.empty()) info.dense = dense_grids[i];
     voxelmaps_info_[i] = info;
 
     resolution = resolution * v_rate;
   }
 
-  // Extract d_multi_buckets_ pointers
-  std::vector<Eigen::Vector4i*> ptrs;
-  ptrs.reserve(multi_buckets.size());
-  for (int i = 0; i < multi_buckets.size(); i++) {
-    ptrs.emplace_back(thrust::raw_pointer_cast(d_multi_buckets_[i].data()));
+  d_dense_words_ = thrust::device_vector<std::uint32_t>(dense_words.size());
+  if (!dense_words.empty()) {
+    check_error << cudaMemcpyAsync(
+      thrust::raw_pointer_cast(d_dense_words_.data()),
+      dense_words.data(),
+      dense_words.size() * sizeof(dense_words[0]),
+      cudaMemcpyHostToDevice,
+      stream);
   }
 
-  // Copy host to device (ptrs)
-  d_multi_buckets_ptrs_.resize(multi_buckets.size());
-  const int ptrs_datasize = sizeof(Eigen::Vector4i*) * multi_buckets.size();
-  check_error << cudaMemcpyAsync(thrust::raw_pointer_cast(d_multi_buckets_ptrs_.data()), ptrs.data(), ptrs_datasize, cudaMemcpyHostToDevice, stream);
-
-  // Copy host to device (voxel map info)
+  d_multi_buckets_ptrs_.resize(ptrs.size());
   d_voxelmaps_info_.resize(voxelmaps_info_.size());
-  const int info_datasize = sizeof(VoxelMapInfo) * voxelmaps_info_.size();
-  check_error
-    << cudaMemcpyAsync(thrust::raw_pointer_cast(d_voxelmaps_info_.data()), voxelmaps_info_.data(), info_datasize, cudaMemcpyHostToDevice, stream);
+  if (!ptrs.empty()) {
+    check_error << cudaMemcpyAsync(
+      thrust::raw_pointer_cast(d_multi_buckets_ptrs_.data()), ptrs.data(), sizeof(ptrs[0]) * ptrs.size(), cudaMemcpyHostToDevice, stream);
+    check_error << cudaMemcpyAsync(
+      thrust::raw_pointer_cast(d_voxelmaps_info_.data()),
+      voxelmaps_info_.data(),
+      sizeof(VoxelMapInfo) * voxelmaps_info_.size(),
+      cudaMemcpyHostToDevice,
+      stream);
+  }
 
   check_error << cudaStreamSynchronize(stream);
 }
