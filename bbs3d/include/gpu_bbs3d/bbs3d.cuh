@@ -105,6 +105,9 @@ public:
   void localize(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose);
 
 private:
+  template <bool UseBuckets>
+  void localize_with_queue(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose);
+
   struct CandidateRange {
     const DiscreteTransformation<float>* data;
     std::size_t size;

@@ -1,10 +1,50 @@
+#include <cassert>
 #include <tuple>
+#include <type_traits>
 #include <gpu_bbs3d/voxelmaps.cuh>
 #include <gpu_bbs3d/bbs3d.cuh>
 #include <gpu_bbs3d/stream_manager/check_error.cuh>
 #include <discrete_transformation/discrete_transformation.hpp>
 
 namespace gpu {
+namespace {
+
+// BBS scores are integer hit counts, bounded by the number of scan points.
+class ScoreBuckets {
+public:
+  using Candidate = DiscreteTransformation<float>;
+
+  explicit ScoreBuckets(std::size_t scan_size) : buckets_(scan_size + 1) {}
+
+  bool empty() const { return count_ == 0; }
+
+  void push(const Candidate& candidate) {
+    const auto score = candidate.score;
+    assert(score >= 0 && static_cast<std::size_t>(score) < buckets_.size());
+    buckets_[score].push_back(candidate);
+    highest_ = std::max(highest_, score);
+    ++count_;
+  }
+
+  const Candidate& top() const { return buckets_[highest_].back(); }
+
+  void pop() {
+    buckets_[highest_].pop_back();
+    if (--count_ == 0) {
+      highest_ = -1;
+    } else {
+      while (buckets_[highest_].empty()) --highest_;
+    }
+  }
+
+private:
+  std::vector<std::vector<Candidate>> buckets_;
+  std::size_t count_ = 0;
+  int highest_ = -1;
+};
+
+}  // namespace
+
 BBS3D::BBS3D()
 : v_rate_(2.0f),
   branch_copy_size_(10000),
@@ -157,6 +197,16 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter) {
 }
 
 void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose) {
+  // The selector handles ties independently of traversal order. Preserve the heap's tie behavior for the other callers.
+  if (select_tied_pose) {
+    localize_with_queue<true>(make_filter, select_tied_pose);
+  } else {
+    localize_with_queue<false>(make_filter, select_tied_pose);
+  }
+}
+
+template <bool UseBuckets>
+void BBS3D::localize_with_queue(const CandidateFilterFactory& make_filter, const TiedPoseSelector& select_tied_pose) {
   using Clock = std::chrono::steady_clock;
   const auto start_time = Clock::now();
   const auto time_limit = start_time + timeout_duration_;
@@ -203,14 +253,18 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSe
   }
 
   ScoreBuffers score_buffers;
-  std::priority_queue<DiscreteTransformation<float>> trans_queue;
+  using Queue = std::conditional_t<UseBuckets, ScoreBuckets, std::priority_queue<DiscreteTransformation<float>>>;
+  auto trans_queue = [&] {
+    if constexpr (UseBuckets) return Queue(src_points_.size());
+    else return Queue{};
+  }();
   {
     auto roots = create_init_transset(ang_info_vec[max_level]);
     prune(roots, 0);
     if (!roots.empty() && (!use_timeout_ || Clock::now() < time_limit)) {
       prepare_weighted_scan(ang_info_vec, d_ang_info_vec, score_buffers);
       if (!use_timeout_ || Clock::now() < time_limit) {
-        // Score every root exactly to preserve the initial heap order for tied scores.
+        // Score every root exactly before loading the queue.
         const CandidateRange range{roots.data(), roots.size(), 0};
         if (!calc_scores(&range, 1, roots.size(), d_ang_info_vec, 0, score_buffers)) {
           update_timing();
@@ -219,7 +273,11 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSe
         for (std::size_t i = 0; i < roots.size(); ++i) {
           roots[i].score = score_buffers.host_scores[i];
         }
-        trans_queue = decltype(trans_queue)(roots.begin(), roots.end());
+        if constexpr (UseBuckets) {
+          for (const auto& root : roots) trans_queue.push(root);
+        } else {
+          trans_queue = Queue(roots.begin(), roots.end());
+        }
       }
     }
   }
@@ -245,7 +303,7 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSe
       update_timing();
       return false;
     }
-    // Read the level-ordered scores in generation order so score ties enter the heap as before.
+    // Read the level-ordered scores in generation order when adding candidates to the queue.
     for (const auto& range : generation_order) {
       auto& candidates = pending_by_level[range.level];
       const auto* scores = score_buffers.host_scores.data() + level_ranges[range.level].offset;
@@ -274,7 +332,7 @@ void BBS3D::localize(const CandidateFilterFactory& make_filter, const TiedPoseSe
     auto trans = trans_queue.top();
     trans_queue.pop();
 
-    // Score the pending batch when the popped candidate empties the heap.
+    // Score the pending batch when the popped candidate empties the queue.
     if (trans_queue.empty() && pending_count != 0) {
       if (!score_pending()) return;
     }
